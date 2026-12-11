@@ -13,13 +13,47 @@ pub async fn set_orientation(landscape: bool, plugin: tauri::State<'_, Orientati
 }
 
 #[cfg(target_os = "ios")]
+static IOS_STATUS_BAR_HIDDEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "ios")]
+static IOS_STATUS_BAR_HOOK: std::sync::Once = std::sync::Once::new();
+
+#[cfg(target_os = "ios")]
+extern "C" fn ios_prefers_status_bar_hidden(
+    _this: *mut objc2::runtime::AnyObject,
+    _cmd: objc2::runtime::Sel,
+) -> objc2::runtime::Bool {
+    objc2::runtime::Bool::new(IOS_STATUS_BAR_HIDDEN.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(target_os = "ios")]
+extern "C" fn ios_prefers_home_indicator_auto_hidden(
+    _this: *mut objc2::runtime::AnyObject,
+    _cmd: objc2::runtime::Sel,
+) -> objc2::runtime::Bool {
+    objc2::runtime::Bool::new(IOS_STATUS_BAR_HIDDEN.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(target_os = "ios")]
 #[tauri::command]
 pub fn set_orientation(app: tauri::AppHandle, landscape: bool) -> Result<(), String> {
+    IOS_STATUS_BAR_HIDDEN.store(landscape, std::sync::atomic::Ordering::Relaxed);
     app.run_on_main_thread(move || {
-        use objc2::msg_send;
         use objc2::rc::Retained;
-        use objc2::runtime::{AnyClass, AnyObject, Bool};
-        use std::ffi::c_void;
+        use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
+        use objc2::{msg_send, sel};
+        use std::ffi::{c_char, c_void};
+
+        extern "C" {
+            fn object_getClass(obj: *const AnyObject) -> *mut AnyClass;
+            fn class_replaceMethod(
+                cls: *mut AnyClass,
+                name: Sel,
+                imp: unsafe extern "C" fn(),
+                types: *const c_char,
+            ) -> Option<unsafe extern "C" fn()>;
+        }
 
         // SAFETY: Runs on the main thread; all ObjC classes and selectors are standard UIKit APIs (iOS 16+).
         unsafe {
@@ -59,19 +93,49 @@ pub fn set_orientation(app: tauri::AppHandle, landscape: bool) -> Result<(), Str
                     continue;
                 }
                 let alloc: *mut AnyObject = msg_send![prefs_cls, alloc];
-                if alloc.is_null() {
+                if !alloc.is_null() {
+                    let prefs: *mut AnyObject = msg_send![alloc, initWithInterfaceOrientations: mask];
+                    if let Some(prefs) = Retained::from_raw(prefs) {
+                        let nil_handler: *const c_void = std::ptr::null();
+                        let _: () = msg_send![
+                            scene,
+                            requestGeometryUpdateWithPreferences: &*prefs,
+                            errorHandler: nil_handler
+                        ];
+                    }
+                }
+
+                // Update rootViewController status bar & home indicator visibility.
+                let windows: *mut AnyObject = msg_send![scene, windows];
+                if windows.is_null() {
                     continue;
                 }
-                let prefs: *mut AnyObject = msg_send![alloc, initWithInterfaceOrientations: mask];
-                let Some(prefs) = Retained::from_raw(prefs) else {
-                    continue;
-                };
-                let nil_handler: *const c_void = std::ptr::null();
-                let _: () = msg_send![
-                    scene,
-                    requestGeometryUpdateWithPreferences: &*prefs,
-                    errorHandler: nil_handler
-                ];
+                let win_count: usize = msg_send![windows, count];
+                for w in 0..win_count {
+                    let window: *mut AnyObject = msg_send![windows, objectAtIndex: w];
+                    if window.is_null() {
+                        continue;
+                    }
+                    let root_vc: *mut AnyObject = msg_send![window, rootViewController];
+                    if root_vc.is_null() {
+                        continue;
+                    }
+                    IOS_STATUS_BAR_HOOK.call_once(|| {
+                        let vc_cls = object_getClass(root_vc);
+                        if !vc_cls.is_null() {
+                            let status_imp: unsafe extern "C" fn() = std::mem::transmute(
+                                ios_prefers_status_bar_hidden as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+                            );
+                            let home_imp: unsafe extern "C" fn() = std::mem::transmute(
+                                ios_prefers_home_indicator_auto_hidden as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+                            );
+                            class_replaceMethod(vc_cls, sel!(prefersStatusBarHidden), status_imp, c"B@:".as_ptr());
+                            class_replaceMethod(vc_cls, sel!(prefersHomeIndicatorAutoHidden), home_imp, c"B@:".as_ptr());
+                        }
+                    });
+                    let _: () = msg_send![root_vc, setNeedsStatusBarAppearanceUpdate];
+                    let _: () = msg_send![root_vc, setNeedsUpdateOfHomeIndicatorAutoHidden];
+                }
             }
         }
     })
