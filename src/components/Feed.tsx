@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { setMobileOrientation } from "../orientation";
-import { isMobile } from "../environment";
+import { isMobile, platform } from "../environment";
 import { fmtTime } from "../format";
 import { useStore } from "../store";
 import { PlaybackWindowActions } from "./DesktopChrome";
@@ -13,6 +13,13 @@ import { registerBackHandler } from "../back";
 import { useVerticalSwipe } from './useVerticalSwipe';
 import type { PreparedMedia } from "../plugins/client";
 import { IMore, IHeart, IHeartF, IPip, IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IList, ILockF, IPauseF, IPlayF, ISearch, ISettings, IVol, IVolMute } from "../icons";
+
+type WebKitVideoElement = HTMLVideoElement & {
+  webkitEnterFullscreen?: () => void;
+  webkitExitFullscreen?: () => void;
+  webkitDisplayingFullscreen?: boolean;
+  webkitSupportsFullscreen?: boolean;
+};
 
 export type PlayerPanel = "detail" | "episodes" | "comments" | "playback";
 type SurfacePanel = PlayerPanel | "more";
@@ -188,14 +195,43 @@ export default function Feed({media, position, active=true, preparing=false, err
     };
   }, [isDesktop, active, preview, setFs, keepPlayingThroughTransition]);
 
-  /* 进入 / 退出全屏：对横屏视频直接调用原生屏幕方向切换，让手机系统界面真正横过来 */
+  /* 进入 / 退出全屏：iOS 优先调用原生 AVPlayer 全屏（支持自动横屏），Android 调用原生屏幕方向切换 */
   const enterFs = useCallback(() => {
     keepPlayingThroughTransition();
+    if (platform === "ios") {
+      const v = videoRef.current?.el() as WebKitVideoElement | null | undefined;
+      if (v && typeof v.webkitEnterFullscreen === "function" && v.webkitSupportsFullscreen !== false) {
+        try {
+          v.webkitEnterFullscreen();
+          return;
+        } catch {
+          if (v.readyState < 1) {
+            setHint("视频加载完成后可进入全屏");
+            return;
+          }
+        }
+      }
+      if (v && typeof v.requestFullscreen === "function") {
+        void v.requestFullscreen().catch(() => {
+          setClean(false);
+          setFs(true);
+        });
+        return;
+      }
+    }
     setClean(false);
     setFs(true);
   }, [setClean, setFs, keepPlayingThroughTransition]);
 
   const exitFs = useCallback(() => {
+    const v = videoRef.current?.el() as WebKitVideoElement | null | undefined;
+    if (platform === "ios" && v?.webkitDisplayingFullscreen && typeof v.webkitExitFullscreen === "function") {
+      try {
+        v.webkitExitFullscreen();
+      } catch {
+        // Ignore if native fullscreen already exited.
+      }
+    }
     keepPlayingThroughTransition();
     setClean(false);
     setFs(false);
@@ -203,7 +239,7 @@ export default function Feed({media, position, active=true, preparing=false, err
 
   /* Keep Activity orientation and immersive system bars in step with playback. */
   useEffect(() => {
-    if (isDesktop || preview || !active || !fs || !isLandscapeVideo) return;
+    if (isDesktop || platform === "ios" || preview || !active || !fs || !isLandscapeVideo) return;
     let live = true;
     void setMobileOrientation(true).catch(() => { if (live) setHint("无法切换屏幕方向，请重试"); });
     return () => { live = false; void setMobileOrientation(false).catch(() => {}); };
